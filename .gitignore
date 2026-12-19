@@ -129,6 +129,9 @@ celerybeat.pid
 # Environments
 .env
 .venv
+.uv-tool/
+.uv-cache/
+backtest_results.json
 env/
 venv/
 ENV/

@@ -31,6 +31,114 @@ def _is_real_env(name: str) -> bool:
     return bool(val and val.strip() and val.strip() not in _PLACEHOLDER_ENV_VALUES)
 
 
+def has_openrouter_key() -> bool:
+    """Return True if a valid OPENROUTER_API_KEY is configured."""
+    return _is_real_env("OPENROUTER_API_KEY")
+
+
+def has_vertex_ai_credentials() -> bool:
+    """
+    Return True if Google Cloud Vertex AI credentials are configured
+    (either VERTEXAI_API_KEY + VERTEXAI_PROJECT, or service account/ADC env vars).
+    """
+    has_api_key_mode = _is_real_env("VERTEXAI_API_KEY") and _is_real_env(
+        "VERTEXAI_PROJECT"
+    )
+    has_adc_mode = _is_real_env("VERTEXAI_PROJECT") and (
+        _is_real_env("VERTEXAI_CREDENTIALS")
+        or _is_real_env("GOOGLE_APPLICATION_CREDENTIALS")
+    )
+    return has_api_key_mode or has_adc_mode
+
+
+_VERTEX_API_KEY_PATCHED = False
+
+
+def configure_vertex_ai_if_needed() -> None:
+    """
+    Bridge LiteLLM's `vertex_ai/` provider to support `VERTEXAI_API_KEY`
+    (Google Cloud Vertex AI API Key via `x-goog-api-key` header) when
+    OAuth2 service-account JSON (`VERTEXAI_CREDENTIALS`) is not used.
+    """
+    global _VERTEX_API_KEY_PATCHED
+    if _VERTEX_API_KEY_PATCHED:
+        return
+
+    try:
+        from litellm.llms.vertex_ai.count_tokens.handler import (
+            VertexAITokenCounter,
+        )
+        from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+    except ImportError:
+        return
+
+    orig_ensure_async = VertexBase._ensure_access_token_async
+    orig_ensure_sync = VertexBase._ensure_access_token
+    orig_validate_env = VertexAITokenCounter.validate_environment
+
+    async def _patched_ensure_access_token_async(
+        self: Any,
+        credentials: Any,
+        project_id: str | None,
+        custom_llm_provider: Any,
+    ) -> tuple[Any, str]:
+        api_key = os.getenv("VERTEXAI_API_KEY", "").strip()
+        if (
+            custom_llm_provider != "gemini"
+            and not credentials
+            and api_key
+            and api_key not in _PLACEHOLDER_ENV_VALUES
+        ):
+            resolved_project = (
+                project_id or os.getenv("VERTEXAI_PROJECT", "").strip()
+            )
+            return {"x-goog-api-key": api_key}, resolved_project
+        return await orig_ensure_async(
+            self,
+            credentials=credentials,
+            project_id=project_id,
+            custom_llm_provider=custom_llm_provider,
+        )
+
+    def _patched_ensure_access_token(
+        self: Any,
+        credentials: Any,
+        project_id: str | None,
+        custom_llm_provider: Any,
+    ) -> tuple[Any, str]:
+        api_key = os.getenv("VERTEXAI_API_KEY", "").strip()
+        if (
+            custom_llm_provider != "gemini"
+            and not credentials
+            and api_key
+            and api_key not in _PLACEHOLDER_ENV_VALUES
+        ):
+            resolved_project = (
+                project_id or os.getenv("VERTEXAI_PROJECT", "").strip()
+            )
+            return {"x-goog-api-key": api_key}, resolved_project
+        return orig_ensure_sync(
+            self,
+            credentials=credentials,
+            project_id=project_id,
+            custom_llm_provider=custom_llm_provider,
+        )
+
+    async def _patched_validate_environment(
+        self: Any, *args: Any, **kwargs: Any
+    ) -> tuple[dict[str, Any], str]:
+        headers, api_base = await orig_validate_env(self, *args, **kwargs)
+        api_key = os.getenv("VERTEXAI_API_KEY", "").strip()
+        if api_key and api_key not in _PLACEHOLDER_ENV_VALUES:
+            headers = {"x-goog-api-key": api_key}
+        return headers, api_base
+
+    VertexBase._ensure_access_token_async = _patched_ensure_access_token_async  # type: ignore[method-assign]
+    VertexBase._ensure_access_token = _patched_ensure_access_token  # type: ignore[method-assign]
+    VertexAITokenCounter.validate_environment = _patched_validate_environment  # type: ignore[method-assign]
+    _VERTEX_API_KEY_PATCHED = True
+
+
 def silence_noisy_dependencies() -> None:
     """
     Quiet warnings from transitive deps that fire on import and confuse new
@@ -51,15 +159,18 @@ def silence_noisy_dependencies() -> None:
         pass
     # LiteLLM is verbose at INFO; its WARNING level is enough for us.
     litellm_logger = logging.getLogger("LiteLLM")
-    litellm_logger.setLevel(logging.WARNING)
+    litellm_logger.setLevel(logging.ERROR)
     litellm_logger.propagate = False
+    configure_vertex_ai_if_needed()
 
 
 def check_environment(strict: bool = True) -> None:
     """
-    Verify METACULUS_TOKEN and at least one LLM key are set. On failure with
-    strict=True, exits the process with a non-zero status.
+    Verify METACULUS_TOKEN and at least one LLM provider (OpenRouter, Vertex AI,
+    OpenAI, or Anthropic) are set. On failure with strict=True, exits the
+    process with a non-zero status.
     """
+    configure_vertex_ai_if_needed()
     problems: list[str] = []
 
     if not _is_real_env("METACULUS_TOKEN"):
@@ -68,16 +179,16 @@ def check_environment(strict: bool = True) -> None:
             "Get one at https://www.metaculus.com/futureeval/participate/"
         )
 
-    has_llm_key = any(
+    has_standard_llm_key = any(
         _is_real_env(k)
         for k in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
     )
+    has_llm_key = has_standard_llm_key or has_vertex_ai_credentials()
     if not has_llm_key:
         problems.append(
-            "No LLM key set. Set OPENROUTER_API_KEY, OPENAI_API_KEY or "
-            "ANTHROPIC_API_KEY (free OpenRouter credits: "
-            "https://forms.gle/aQdYMq9Pisrf1v7d8). The Metaculus LLM proxy that "
-            "the bot used to fall back to is no longer available."
+            "No LLM credentials set. Set OPENROUTER_API_KEY, Vertex AI "
+            "(VERTEXAI_API_KEY + VERTEXAI_PROJECT), OPENAI_API_KEY, or "
+            "ANTHROPIC_API_KEY."
         )
 
     if problems:

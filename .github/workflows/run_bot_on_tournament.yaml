@@ -2,44 +2,92 @@ name: Forecast on new AI tournament questions
 
 on:
   workflow_dispatch:
+    inputs:
+      tournament_id:
+        description: "Primary tournament slug or ID (default: minibench)"
+        required: false
+        default: "minibench"
+      seasonal_tournament_id:
+        description: "Optional 2027 Spring FutureEval ($50k Main Tournament) ID or slug"
+        required: false
+        default: ""
+      max_questions:
+        description: "Maximum number of new questions to forecast in this run"
+        required: false
+        default: "10"
   schedule:
-    - cron: "7,27,47 * * * *" # every 20 min, offset off the hour. Make sure to skip already-forecasted questions!
+    - cron: "7,27,47 * * * *" # every 20 min, offset off the hour. Skips already-forecasted questions!
 
-# Add concurrency group to prevent parallel runs
+# Concurrency lock to prevent overlapping scheduled runs from burning API quota
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
-
-# Daily job to run the simple forecast bot
 jobs:
   forecast_job:
-    runs-on: ubuntu-latest # determines the machine that will run the job - keep as is
-    steps: # sets up the steps that will be run in order
-      # setup repository with all necessary dependencies - keep as is
+    runs-on: ubuntu-latest
+    timeout-minutes: 25 # Hard timeout protection against hung network/API calls
+    steps:
       - name: Check out repository
         uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.0
         with:
           version: "0.13.1"
+
       - name: Install dependencies
         run: uv sync --locked
-      - name: Run bot
+
+      - name: Run forecasting bot
         run: |
-          uv run python main.py
-        # this reads the environment variables from the github repository.
-        # Store under Settings --> Secrets and variables --> Actions
+          uv run python main.py \
+            --mode tournament \
+            --publish \
+            --summary-file step_summary.md
         env:
-          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }} # replace this with the name of the variable under which you stored your own Metaculus token
+          # ---- Tournament Routing ----
+          # Default target is "minibench".
+          # When the 2027 Spring FutureEval ($50k Main Tournament) launches, either:
+          #   1) Set repository variable SEASONAL_TOURNAMENT_ID (Settings -> Secrets and variables -> Actions -> Variables), OR
+          #   2) Replace the empty string below with the 2027 Spring tournament ID/slug (e.g. "spring-aib-2027" or numeric ID).
+          TOURNAMENT_ID: ${{ inputs.tournament_id || vars.TOURNAMENT_ID || 'minibench' }}
+          SEASONAL_TOURNAMENT_ID: ${{ inputs.seasonal_tournament_id || vars.SEASONAL_TOURNAMENT_ID || '' }}
+          MAX_QUESTIONS_PER_RUN: ${{ inputs.max_questions || vars.MAX_QUESTIONS_PER_RUN || '10' }}
+          MAX_COST_PER_QUESTION: ${{ vars.MAX_COST_PER_QUESTION || '0.30' }}
+
+          # ---- Required Metaculus Bot Token ----
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+
+          # ---- Primary LLM Provider Option A: Google Cloud Vertex AI ----
+          VERTEXAI_API_KEY: ${{ secrets.VERTEXAI_API_KEY }}
+          VERTEXAI_PROJECT: ${{ secrets.VERTEXAI_PROJECT || vars.VERTEXAI_PROJECT || 'power-train-516310' }}
+          VERTEXAI_LOCATION: ${{ secrets.VERTEXAI_LOCATION || vars.VERTEXAI_LOCATION || 'global' }}
+
+          # ---- Primary LLM Provider Option B: OpenRouter (seamless switch) ----
+          # If OPENROUTER_API_KEY is added to GitHub Secrets, build_default_llms()
+          # automatically switches to OpenRouter without any code changes.
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+
+          # ---- Optional LLM & Search Providers ----
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
           ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
           KEENABLE_API_KEY: ${{ secrets.KEENABLE_API_KEY }}
+
+      - name: Write Forecast Report to GitHub Step Summary
+        if: always()
+        run: |
+          if [ -f step_summary.md ]; then
+            cat step_summary.md >> $GITHUB_STEP_SUMMARY
+          else
+            echo "⚠️ No step_summary.md was generated during this run." >> $GITHUB_STEP_SUMMARY
+          fi
